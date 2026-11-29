@@ -393,7 +393,7 @@ func addPaneVars(v map[string]string, s *Server, p *Pane) {
 	v["insert_flag"] = "0"
 	v["keypad_cursor_flag"] = boolVar(vt.cursorApp)
 	v["keypad_flag"] = "0"
-	v["wrap_flag"] = "1"
+	v["wrap_flag"] = boolVar(!vt.noWrap)
 	v["mouse_any_flag"] = "0"
 	v["mouse_standard_flag"] = "0"
 	v["mouse_button_flag"] = "0"

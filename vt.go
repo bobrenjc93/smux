@@ -24,6 +24,7 @@ type VT struct {
 
 	cx, cy       int  // cursor
 	cursorApp    bool // DECCKM: application cursor keys (affects send-keys)
+	noWrap       bool // DECAWM off (CSI ? 7 l): text stops at the right margin
 	bracketPaste bool // mode 2004 (affects paste-buffer -p)
 	wrapNext     bool
 	savedX       int
@@ -332,6 +333,7 @@ func (v *VT) reset() {
 	v.attr = defaultAttr
 	v.cx, v.cy = 0, 0
 	v.wrapNext = false
+	v.noWrap = false
 	v.top, v.bot = 0, v.height-1
 	v.onAlt = false
 	v.alt = nil
@@ -372,6 +374,10 @@ func (v *VT) print(r rune) {
 		}
 		return
 	}
+	if v.noWrap {
+		v.printNoWrap(r, w)
+		return
+	}
 	if v.wrapNext {
 		v.cx = 0
 		v.lineFeed()
@@ -392,6 +398,32 @@ func (v *VT) print(r rune) {
 	if v.cx >= v.width {
 		v.cx = v.width - 1
 		v.wrapNext = true
+	}
+}
+
+// printNoWrap places a character while autowrap is off (DECAWM reset).
+//
+// A full-screen program turns autowrap off so that a line it writes one
+// character too long -- a width it measured differently from the terminal --
+// costs it the last column and nothing else. Wrapped instead, the overrun
+// lands on the row below, over whatever the program drew there and believes
+// is still there, and a capture hands that row to the client as the truth.
+//
+// Matches tmux: once the cursor is on the last column every further
+// character replaces the one there; a wide character with no room left is
+// dropped; and text written while a wrap was already pending from before
+// autowrap went off is dropped too.
+func (v *VT) printNoWrap(r rune, w int) {
+	if v.wrapNext || v.cx+w > v.width {
+		return
+	}
+	v.putCell(v.cx, v.cy, vtCell{text: string(r), width: int8(w), attr: v.attr})
+	if w == 2 {
+		v.putCell(v.cx+1, v.cy, vtCell{text: "", width: 0, attr: v.attr})
+	}
+	v.cx += w
+	if v.cx > v.width-1 {
+		v.cx = v.width - 1
 	}
 }
 
@@ -549,6 +581,8 @@ func (v *VT) dispatchCSI() {
 				switch m {
 				case 1:
 					v.cursorApp = set
+				case 7:
+					v.noWrap = !set
 				case 2004:
 					v.bracketPaste = set
 				case 1049, 1047, 47:

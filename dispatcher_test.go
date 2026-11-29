@@ -241,6 +241,28 @@ func TestDispatcherPasteFlow(t *testing.T) {
 	waitFileContains(t, out2, "\x1b[200~wrapped\x1b[201~\n")
 }
 
+// wrap_flag has to follow the pane's program. A client that repaints the pane
+// and puts the terminal back the way it found it reads this to know whether
+// that means autowrap on or off.
+func TestWrapFlagFollowsThePane(t *testing.T) {
+	_, sock := startTestServer(t)
+	it := dialControl(t, sock, "new")
+	defer it.close()
+	it.attach()
+
+	waitForFlag(t, it, "#{wrap_flag}", "1")
+
+	it.send(`send-keys -t %0 -l "printf '\\033[?7l'" ; send-keys -t %0 -H 0d`)
+	it.readBlock()
+	it.readBlock()
+	waitForFlag(t, it, "#{wrap_flag}", "0")
+
+	it.send(`send-keys -t %0 -l "printf '\\033[?7h'" ; send-keys -t %0 -H 0d`)
+	it.readBlock()
+	it.readBlock()
+	waitForFlag(t, it, "#{wrap_flag}", "1")
+}
+
 func waitFileContains(t *testing.T, path, want string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)

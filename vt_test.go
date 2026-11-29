@@ -188,6 +188,58 @@ func TestVTIgnoresUnknownSequences(t *testing.T) {
 	}
 }
 
+// Autowrap off (CSI ? 7 l) is how a full-screen program makes sure a line it
+// overruns stays one line. Every expectation here is what tmux 3.6a does with
+// the same bytes.
+func TestVTAutowrapOff(t *testing.T) {
+	cases := []struct {
+		name, input, want string
+		cx, cy            int
+	}{
+		{
+			"text past the margin replaces the last column",
+			"\x1b[?7labcdefghijKLM\r\nnext",
+			"abcdefghiM\nnext", 4, 1,
+		},
+		{
+			"a full line leaves the cursor on it",
+			"\x1b[?7labcdefghij\x1b[5GQ",
+			"abcdQfghij", 5, 0,
+		},
+		{
+			"a wide character with no room is dropped",
+			"\x1b[?7labcdefghi\uff21Z",
+			"abcdefghiZ", 9, 0,
+		},
+		{
+			"turning it back on wraps again",
+			"\x1b[?7labcdefghijK\x1b[?7h\r\nabcdefghijKLM",
+			"abcdefghiK\nabcdefghij\nKLM", 3, 2,
+		},
+		{
+			"a wrap pending from before survives, and text meanwhile is dropped",
+			"abcdefghij\x1b[?7lXY\x1b[?7hZW",
+			"abcdefghij\nZW", 2, 1,
+		},
+	}
+	for _, c := range cases {
+		v := feedVT(t, 10, 5, c.input)
+		if got := capturePlain(v); got != c.want {
+			t.Errorf("%s: capture = %q, want %q", c.name, got, c.want)
+		}
+		if v.cx != c.cx || v.cy != c.cy {
+			t.Errorf("%s: cursor = %d,%d, want %d,%d", c.name, v.cx, v.cy, c.cx, c.cy)
+		}
+	}
+}
+
+func TestVTAutowrapResetByRIS(t *testing.T) {
+	v := feedVT(t, 10, 5, "\x1b[?7l\x1bcabcdefghijKLM")
+	if got := capturePlain(v); got != "abcdefghij\nKLM" {
+		t.Errorf("capture after reset = %q", got)
+	}
+}
+
 func TestVTCursorAppMode(t *testing.T) {
 	v := feedVT(t, 20, 5, "\x1b[?1h")
 	if !v.cursorApp {
