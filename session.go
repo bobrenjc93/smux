@@ -153,35 +153,96 @@ func (s *Server) newWindowLocked(sess *Session, dir string) (*Window, error) {
 
 // paneReadLoop pumps PTY output into the screen model and to attached
 // control clients.
+//
+// Output goes on in whole characters. A read ends wherever the kernel's PTY
+// buffer did (every 4095 bytes on Linux), which for a program repainting a
+// screen of box-drawing is regularly the middle of a character, and each
+// read becomes its own %output line. tmux sends the two halves on two lines
+// and leaves the client to join them; a client that turns a line into text
+// before it has the next one cannot, and shows U+FFFD where the character
+// was. So the unfinished tail of a read waits for the read that finishes it.
+// Nothing is lost or reordered, only the line boundaries move, by at most
+// three bytes.
 func (s *Server) paneReadLoop(p *Pane) {
 	buf := make([]byte, 32*1024)
+	held := 0 // bytes at the front of buf kept back from the last read
 	for {
-		n, err := p.ptmx.Read(buf)
+		n, err := p.ptmx.Read(buf[held:])
 		if n > 0 {
-			data := buf[:n]
-			s.mu.Lock()
-			p.vt.Feed(data)
-			// A query in that output is owed an answer typed back at the
-			// program. Written before the %output notification goes out so a
-			// program that blocks on the reply is never waiting on a client.
-			if replies := p.vt.TakeReplies(); len(replies) > 0 {
-				if _, err := p.ptmx.Write(replies); err != nil {
-					s.logger.Printf("pane %%%d: writing terminal query reply: %v", p.id, err)
-				}
+			total := held + n
+			whole := total - incompleteUTF8Suffix(buf[:total])
+			if whole > 0 {
+				s.paneOutput(p, buf[:whole])
 			}
-			p.window.session.activity = time.Now()
-			line := fmt.Sprintf("%%output %%%d %s", p.id, escapeOutput(data))
-			for c := range s.clients {
-				if c.session == p.window.session {
-					c.notify(line)
-				}
-			}
-			s.mu.Unlock()
+			held = copy(buf, buf[whole:total])
 		}
 		if err != nil {
-			return // EIO when the child exits; paneWaitLoop cleans up
+			// EIO when the child exits; paneWaitLoop cleans up. A tail
+			// still waiting will never be finished: send it as it is,
+			// unless the window has already been reported closed.
+			if held > 0 {
+				s.mu.Lock()
+				if !p.dead {
+					s.paneOutputLocked(p, buf[:held])
+				}
+				s.mu.Unlock()
+			}
+			return
 		}
 	}
+}
+
+// paneOutput takes one piece of a pane's output: into its screen model, and
+// out to every attached client as a %output line.
+func (s *Server) paneOutput(p *Pane, data []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.paneOutputLocked(p, data)
+}
+
+func (s *Server) paneOutputLocked(p *Pane, data []byte) {
+	p.vt.Feed(data)
+	// A query in that output is owed an answer typed back at the
+	// program. Written before the %output notification goes out so a
+	// program that blocks on the reply is never waiting on a client.
+	if replies := p.vt.TakeReplies(); len(replies) > 0 {
+		if _, err := p.ptmx.Write(replies); err != nil {
+			s.logger.Printf("pane %%%d: writing terminal query reply: %v", p.id, err)
+		}
+	}
+	p.window.session.activity = time.Now()
+	line := fmt.Sprintf("%%output %%%d %s", p.id, escapeOutput(data))
+	for c := range s.clients {
+		if c.session == p.window.session {
+			c.notify(line)
+		}
+	}
+}
+
+// incompleteUTF8Suffix reports how many bytes at the end of data begin a
+// UTF-8 character that data stops short of finishing: 0 when it ends on a
+// whole character, or on bytes that no continuation could complete.
+func incompleteUTF8Suffix(data []byte) int {
+	for back := 1; back <= 3 && back <= len(data); back++ {
+		c := data[len(data)-back]
+		if c&0xC0 == 0x80 {
+			continue // a continuation byte; its lead is further back
+		}
+		need := 0
+		switch {
+		case c&0xE0 == 0xC0:
+			need = 2
+		case c&0xF0 == 0xE0:
+			need = 3
+		case c&0xF8 == 0xF0:
+			need = 4
+		}
+		if need > back {
+			return back
+		}
+		return 0
+	}
+	return 0
 }
 
 // paneWaitLoop reaps the shell process and closes the window when it exits.
